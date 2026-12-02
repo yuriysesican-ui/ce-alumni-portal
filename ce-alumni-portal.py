@@ -250,7 +250,7 @@ init_file(FILE_PIN_REQUESTS, HEADERS_PIN_REQUESTS)
 
 
 # ==============================================================================
-# CLOUD DATA PERSISTENCE & GOOGLE SHEETS DATABASE INTEGRATION ENGINE (V33)
+# CLOUD DATA PERSISTENCE & GOOGLE SHEETS DATABASE INTEGRATION ENGINE (V34)
 # ==============================================================================
 import base64
 import json
@@ -270,40 +270,70 @@ SHEET_TAB_MAP = {
 }
 
 def get_gsheets_config():
-    """Retrieves Google Sheets Spreadsheet URL or ID and Service Account credentials from st.secrets if configured."""
+    """Retrieves Google Sheets Spreadsheet URL, Webhook URL, and Service Account credentials from st.secrets if configured."""
     try:
         spreadsheet_url = None
+        webhook_url = None
         
-        # 1. Check st.secrets connections.gsheets.spreadsheet
+        # 1. Check st.secrets connections.gsheets
         if "connections" in st.secrets and "gsheets" in st.secrets["connections"]:
             spreadsheet_url = st.secrets["connections"]["gsheets"].get("spreadsheet", None)
+            webhook_url = st.secrets["connections"]["gsheets"].get("webhook", None) or st.secrets["connections"]["gsheets"].get("webhook_url", None)
             
-        # 2. Check top-level SPREADSHEET_URL / GSHEETS_URL
+        # 2. Check top-level URLs
         if not spreadsheet_url:
             spreadsheet_url = st.secrets.get("SPREADSHEET_URL", None) or st.secrets.get("GSHEETS_URL", None)
+        if not webhook_url:
+            webhook_url = st.secrets.get("WEBHOOK_URL", None) or st.secrets.get("GSHEETS_WEBHOOK_URL", None) or st.secrets.get("WEBHOOK", None)
             
         # 3. Check gcp_service_account
         service_account = st.secrets.get("gcp_service_account", None)
         
-        if spreadsheet_url or service_account:
-            return (spreadsheet_url.strip() if spreadsheet_url else None), service_account
+        if spreadsheet_url or service_account or webhook_url:
+            return (spreadsheet_url.strip() if spreadsheet_url else None), (webhook_url.strip() if webhook_url else None), service_account
     except Exception:
         pass
-    return None, None
+    return None, None, None
 
 def sync_dataframe_to_gsheets(df, filename, headers):
     """
     Syncs a DataFrame directly to its corresponding tab in Google Sheets.
-    Supports streamlit-gsheets connection, gspread service account, and fallback handlers.
+    Supports Google Apps Script Webhook, streamlit-gsheets connection, gspread service account, and fallback handlers.
     """
-    spreadsheet_url, service_account = get_gsheets_config()
+    spreadsheet_url, webhook_url, service_account = get_gsheets_config()
     tab_name = SHEET_TAB_MAP.get(filename, filename)
     
-    # 1. Try streamlit-gsheets Connection if installed/configured
+    for h in headers:
+        if h not in df.columns:
+            df[h] = ""
+    clean_df = df[headers].fillna("").astype(str)
+    
+    # 0. Try Google Apps Script Webhook (Easiest, 100% reliable write without GCP service account)
+    if webhook_url:
+        try:
+            rows = [headers] + clean_df.values.tolist()
+            payload_data = json.dumps({
+                "action": "update_all",
+                "tab_name": tab_name,
+                "rows": rows
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                webhook_url,
+                data=payload_data,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status in [200, 201]:
+                    return True
+        except Exception:
+            pass
+
+    # 1. Try streamlit-gsheets Connection if configured with write permissions
     try:
         from streamlit_gsheets import GSheetsConnection
         conn = st.connection("gsheets", type=GSheetsConnection)
-        conn.update(worksheet=tab_name, data=df[headers])
+        conn.update(worksheet=tab_name, data=clean_df)
         return True
     except Exception:
         pass
@@ -319,7 +349,7 @@ def sync_dataframe_to_gsheets(df, filename, headers):
             except Exception:
                 ws = sh.add_worksheet(title=tab_name, rows="1000", cols="30")
             ws.clear()
-            ws.update([headers] + df[headers].values.tolist())
+            ws.update([headers] + clean_df.values.tolist())
             return True
     except Exception:
         pass
@@ -330,8 +360,8 @@ def pull_dataframe_from_gsheets(filename, headers):
     """
     Pulls live data rows from a Google Sheet tab into the local DataFrame and CSV cache.
     """
-    spreadsheet_url, service_account = get_gsheets_config()
-    if not spreadsheet_url and not service_account:
+    spreadsheet_url, webhook_url, service_account = get_gsheets_config()
+    if not spreadsheet_url and not service_account and not webhook_url:
         return None
         
     tab_name = SHEET_TAB_MAP.get(filename, filename)
@@ -573,9 +603,11 @@ if st.session_state["logged_user"]:
 elif st.session_state["is_admin"]:
     c_wel, c_out = st.columns([5, 1])
     with c_wel:
-        gs_url, gs_sa = get_gsheets_config()
-        if gs_url or gs_sa:
-            st.success("🔓 **Administrator Session Active** | 🟢 Google Sheets Database Connected (Real-Time Cloud Persistence Active)")
+        gs_url, gs_wh, gs_sa = get_gsheets_config()
+        if gs_wh or gs_sa:
+            st.success("🔓 **Administrator Session Active** | 🟢 Google Sheets Database Connected (Read/Write Auto-Sync ACTIVE)")
+        elif gs_url:
+            st.warning("🔓 **Administrator Session Active** | 🟡 Google Sheets Connected (Read-Only) — Enable Webhook in Section 6 to allow live writes")
         else:
             st.info("🔓 **Administrator Session Active** | 🟡 Local CSV Cache (Connect Google Sheets in Section 6 for real-time cloud database)")
     with c_out:
@@ -2286,14 +2318,23 @@ elif st.session_state["is_admin"]:
     st.markdown('<div class="section-header">Section 6: Master Data Management & Google Sheets Database Hub</div>', unsafe_allow_html=True)
 
     # Cloud Persistence Status Card
-    gs_url_check, gs_sa_check = get_gsheets_config()
-    if gs_url_check or gs_sa_check:
-        st.success("🟢 **Google Sheets Database Connection ACTIVE** | All alumni registrations, profile updates, board exam records, and feedback entries sync directly to your private Google Sheet in real time.")
+    gs_url_check, gs_wh_check, gs_sa_check = get_gsheets_config()
+    if gs_wh_check or gs_sa_check:
+        st.success("🟢 **Google Sheets Read/Write Connection ACTIVE** | All alumni registrations, profile updates, board exam records, and feedback entries sync directly to your private Google Sheet in real time.")
+    elif gs_url_check:
+        st.warning("🟡 **Google Sheets Connected (Read-Only)** | Streamlit can read from your Google Sheet, but Google requires Webhook or Service Account authorization to allow automated *writing*. Follow the 2-minute Webhook guide on the right to enable live writes!")
     else:
         st.info("🟡 **Local CSV Storage Mode** | Streamlit is currently operating on local CSV files. Connect your private **Google Sheet** below to save all live alumni submissions permanently to your Google Drive in real time!")
 
     sync_col1, sync_col2 = st.columns([1.5, 2.5])
     with sync_col1:
+        if st.button("🧪 Test Write to Google Sheets", key="btn_test_gsheets_write"):
+            df_test = load_csv_safely(FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO)
+            if sync_dataframe_to_gsheets(df_test, FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO):
+                st.success("🎉 Test Write Successful! Streamlit was able to write to your Google Sheet.")
+            else:
+                st.error("❌ Test Write Failed. Google blocked unauthenticated API write access. Please add your `webhook` URL to Streamlit Secrets as shown in the 2-Minute Guide on the right.")
+
         if st.button("📊 Sync / Refresh All Data from Google Sheets", key="btn_refresh_gsheets_data"):
             synced_count = pull_all_gsheets_data()
             if synced_count > 0:
@@ -2320,29 +2361,50 @@ elif st.session_state["is_admin"]:
             if push_count > 0:
                 st.success(f"🎉 Successfully pushed {push_count} local table(s) to Google Sheets!")
             else:
-                st.error("❌ Push failed. Please check Streamlit Cloud Secrets for Google Sheets connection.")
+                st.error("❌ Push failed. Please enable Webhook in Streamlit Cloud Secrets to authorize Google Sheet write access.")
 
     with sync_col2:
-        with st.expander("📖 2-Minute Setup: Connect Google Sheets to Your Portal"):
+        with st.expander("📖 2-Minute Setup: Enable Live Write Access (Google Apps Script Webhook)"):
             st.markdown("""
-            **How to link your live portal to a private Google Sheet on your Google Drive:**
+            **Why is Webhook needed?** Google allows public reading of spreadsheets via URL, but requires write authorization to allow automated apps to add rows.
 
-            1. **Create a Google Sheet:** On your Google Drive, create a new blank Google Sheet titled **`USJ-R CE Alumni Master Database`**.
-            2. **Create the 7 Tabs:** Rename or add 7 tabs at the bottom with these exact names:
-               * `Alumni_Information`
-               * `Board_Exam_Data`
-               * `Career_Tracer`
-               * `Graduate_Studies`
-               * `CQI_Interventions`
-               * `Alumni_Feedback`
-               * `PIN_Reset_Requests`
-            3. **Set Sharing:** Click **Share** (top right) -> change access to **"Anyone with the link can edit"** (or use a Google Service Account). Copy the spreadsheet link.
-            4. **Add to Streamlit Cloud Secrets:** Go to your app on [share.streamlit.io](https://share.streamlit.io) -> click **3 dots ⋮** next to your app -> **Settings** -> **Secrets**. Paste:
+            **Follow these 4 steps to enable live writes in 2 minutes:**
+
+            1. **Open Apps Script:** Open your Google Sheet in Google Drive -> Click **Extensions** -> **Apps Script**.
+            2. **Paste Code:** Delete any text in the editor and paste this code:
+            ```javascript
+            function doPost(e) {
+              try {
+                var data = JSON.parse(e.postData.contents);
+                var ss = SpreadsheetApp.getActiveSpreadsheet();
+                var sheet = ss.getSheetByName(data.tab_name);
+                if (!sheet) { sheet = ss.insertSheet(data.tab_name); }
+                if (data.action === "update_all") {
+                  sheet.clear();
+                  if (data.rows && data.rows.length > 0) {
+                    sheet.getRange(1, 1, data.rows.length, data.rows[0].length).setValues(data.rows);
+                  }
+                }
+                return ContentService.createTextOutput(JSON.stringify({status: "success"})).setMimeType(ContentService.MimeType.JSON);
+              } catch(err) {
+                return ContentService.createTextOutput(JSON.stringify({status: "error", message: err.toString()})).setMimeType(ContentService.MimeType.JSON);
+              }
+            }
+            ```
+            3. **Deploy Web App:**
+               * Click **Deploy** (top right) -> **New deployment**.
+               * Select type: **Web app** (gear icon).
+               * Execute as: **Me**.
+               * Who has access: **Anyone**.
+               * Click **Deploy**, authorize permissions, and copy the **Web app URL** (starts with `https://script.google.com/macros/s/.../exec`).
+            4. **Paste into Streamlit Cloud Secrets:**
+               Add `webhook` to your Streamlit Secrets box:
             ```toml
             [connections.gsheets]
-            spreadsheet = "https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID_HERE/edit"
+            spreadsheet = "https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID/edit"
+            webhook = "https://script.google.com/macros/s/YOUR_WEBAPP_URL/exec"
             ```
-            *Once saved, every alumnus submission will save directly into your Google Sheet in real-time, completely protected against server restarts!*
+            *Once added, all alumni form submissions will instantly write to your Google Sheet!*
             """)
 
     st.divider()

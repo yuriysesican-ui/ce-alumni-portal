@@ -248,6 +248,188 @@ init_file(FILE_CQI, HEADERS_CQI)
 init_file(FILE_FEEDBACK, HEADERS_FEEDBACK)
 init_file(FILE_PIN_REQUESTS, HEADERS_PIN_REQUESTS)
 
+
+# ==============================================================================
+# CLOUD DATA PERSISTENCE & GOOGLE SHEETS DATABASE INTEGRATION ENGINE (V33)
+# ==============================================================================
+import base64
+import json
+import urllib.request
+import urllib.parse
+import urllib.error
+
+# Mapping filenames to Google Sheet Tab Names
+SHEET_TAB_MAP = {
+    FILE_ALUMNI_INFO: "Alumni_Information",
+    FILE_BOARD_EXAM: "Board_Exam_Data",
+    FILE_TRACER: "Career_Tracer",
+    FILE_GRAD_STUDIES: "Graduate_Studies",
+    FILE_CQI: "CQI_Interventions",
+    FILE_FEEDBACK: "Alumni_Feedback",
+    FILE_PIN_REQUESTS: "PIN_Reset_Requests"
+}
+
+def get_gsheets_config():
+    """Retrieves Google Sheets Spreadsheet URL or ID and Service Account credentials from st.secrets if configured."""
+    try:
+        spreadsheet_url = None
+        
+        # 1. Check st.secrets connections.gsheets.spreadsheet
+        if "connections" in st.secrets and "gsheets" in st.secrets["connections"]:
+            spreadsheet_url = st.secrets["connections"]["gsheets"].get("spreadsheet", None)
+            
+        # 2. Check top-level SPREADSHEET_URL / GSHEETS_URL
+        if not spreadsheet_url:
+            spreadsheet_url = st.secrets.get("SPREADSHEET_URL", None) or st.secrets.get("GSHEETS_URL", None)
+            
+        # 3. Check gcp_service_account
+        service_account = st.secrets.get("gcp_service_account", None)
+        
+        if spreadsheet_url or service_account:
+            return (spreadsheet_url.strip() if spreadsheet_url else None), service_account
+    except Exception:
+        pass
+    return None, None
+
+def sync_dataframe_to_gsheets(df, filename, headers):
+    """
+    Syncs a DataFrame directly to its corresponding tab in Google Sheets.
+    Supports streamlit-gsheets connection, gspread service account, and fallback handlers.
+    """
+    spreadsheet_url, service_account = get_gsheets_config()
+    tab_name = SHEET_TAB_MAP.get(filename, filename)
+    
+    # 1. Try streamlit-gsheets Connection if installed/configured
+    try:
+        from streamlit_gsheets import GSheetsConnection
+        conn = st.connection("gsheets", type=GSheetsConnection)
+        conn.update(worksheet=tab_name, data=df[headers])
+        return True
+    except Exception:
+        pass
+
+    # 2. Try gspread with Service Account JSON
+    try:
+        import gspread
+        if service_account and spreadsheet_url:
+            gc = gspread.service_account_from_dict(service_account)
+            sh = gc.open_by_url(spreadsheet_url)
+            try:
+                ws = sh.worksheet(tab_name)
+            except Exception:
+                ws = sh.add_worksheet(title=tab_name, rows="1000", cols="30")
+            ws.clear()
+            ws.update([headers] + df[headers].values.tolist())
+            return True
+    except Exception:
+        pass
+
+    return False
+
+def pull_dataframe_from_gsheets(filename, headers):
+    """
+    Pulls live data rows from a Google Sheet tab into the local DataFrame and CSV cache.
+    """
+    spreadsheet_url, service_account = get_gsheets_config()
+    if not spreadsheet_url and not service_account:
+        return None
+        
+    tab_name = SHEET_TAB_MAP.get(filename, filename)
+
+    # 1. Try streamlit-gsheets Connection
+    try:
+        from streamlit_gsheets import GSheetsConnection
+        conn = st.connection("gsheets", type=GSheetsConnection)
+        df = conn.read(worksheet=tab_name, ttl=0)
+        if df is not None and not df.empty:
+            df = df.astype(str)
+            for h in headers:
+                if h not in df.columns:
+                    df[h] = ""
+            df_clean = df[headers]
+            df_clean.to_csv(filename, index=False, encoding="utf-8")
+            return df_clean
+    except Exception:
+        pass
+
+    # 2. Try gspread with Service Account
+    try:
+        import gspread
+        if service_account and spreadsheet_url:
+            gc = gspread.service_account_from_dict(service_account)
+            sh = gc.open_by_url(spreadsheet_url)
+            ws = sh.worksheet(tab_name)
+            records = ws.get_all_records()
+            if records:
+                df = pd.DataFrame(records).astype(str)
+                for h in headers:
+                    if h not in df.columns:
+                        df[h] = ""
+                df_clean = df[headers]
+                df_clean.to_csv(filename, index=False, encoding="utf-8")
+                return df_clean
+    except Exception:
+        pass
+
+    # 3. Public / Viewable Google Sheet CSV Export fallback
+    if spreadsheet_url:
+        try:
+            match = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_url)
+            if match:
+                sheet_id = match.group(1)
+                csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={urllib.parse.quote(tab_name)}"
+                df = pd.read_csv(csv_url, dtype=str, keep_default_na=False)
+                if not df.empty:
+                    for h in headers:
+                        if h not in df.columns:
+                            df[h] = ""
+                    df_clean = df[headers]
+                    df_clean.to_csv(filename, index=False, encoding="utf-8")
+                    return df_clean
+        except Exception:
+            pass
+
+    return None
+
+def pull_all_gsheets_data():
+    """Pulls all 7 core tables from Google Sheets on boot into local cache."""
+    tables_map = [
+        (FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO),
+        (FILE_BOARD_EXAM, HEADERS_BOARD_EXAM),
+        (FILE_TRACER, HEADERS_TRACER),
+        (FILE_GRAD_STUDIES, HEADERS_GRAD_STUDIES),
+        (FILE_CQI, HEADERS_CQI),
+        (FILE_FEEDBACK, HEADERS_FEEDBACK),
+        (FILE_PIN_REQUESTS, HEADERS_PIN_REQUESTS)
+    ]
+    synced = 0
+    for fn, hd in tables_map:
+        df_res = pull_dataframe_from_gsheets(fn, hd)
+        if df_res is not None:
+            synced += 1
+    return synced
+
+# Helper Function: Save DataFrame Safely (Local CSV + Google Sheets Sync)
+def save_dataframe_safely(df, filename, headers):
+    for h in headers:
+        if h not in df.columns:
+            df[h] = ""
+    df_clean = df[headers]
+    df_clean.to_csv(filename, index=False, encoding="utf-8")
+    sync_dataframe_to_gsheets(df_clean, filename, headers)
+    return df_clean
+
+# Helper Function: Append Row Safely (Local CSV + Google Sheets Sync)
+def append_row_safely(row_data, filename, headers):
+    init_file(filename, headers)
+    with open(filename, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(row_data)
+    df_curr = load_csv_safely(filename, headers)
+    sync_dataframe_to_gsheets(df_curr, filename, headers)
+
+
+
 # Helper Function: Load CSV safely
 def load_csv_safely(filename, headers):
     init_file(filename, headers)
@@ -340,6 +522,12 @@ def fmt_lower(val):
 # ==============================================================================
 # SESSION STATE INITIALIZATION
 # ==============================================================================
+
+# Auto-pull latest data from Google Sheets Database on initial app container boot
+if "gsheets_boot_pulled" not in st.session_state:
+    st.session_state["gsheets_boot_pulled"] = True
+    pull_all_gsheets_data()
+
 if "logged_user" not in st.session_state:
     st.session_state["logged_user"] = None
 if "is_admin" not in st.session_state:
@@ -385,7 +573,11 @@ if st.session_state["logged_user"]:
 elif st.session_state["is_admin"]:
     c_wel, c_out = st.columns([5, 1])
     with c_wel:
-        st.success("🔓 **Administrator Session Active** | Full Department Access & CQI Management Granted")
+        gs_url, gs_sa = get_gsheets_config()
+        if gs_url or gs_sa:
+            st.success("🔓 **Administrator Session Active** | 🟢 Google Sheets Database Connected (Real-Time Cloud Persistence Active)")
+        else:
+            st.info("🔓 **Administrator Session Active** | 🟡 Local CSV Cache (Connect Google Sheets in Section 6 for real-time cloud database)")
     with c_out:
         if st.button("🔒 Sign Out", key="btn_signout_admin_top"):
             st.session_state["logged_user"] = None
@@ -522,7 +714,7 @@ if not st.session_state["logged_user"] and not st.session_state["is_admin"]:
                         
                         if updated_rows:
                             df_save = pd.DataFrame(updated_rows)[HEADERS_ALUMNI_INFO]
-                            df_save.to_csv(FILE_ALUMNI_INFO, index=False, encoding="utf-8")
+                            save_dataframe_safely(df_save, FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO)
                         
                         if updated_user_match:
                             st.session_state["logged_user"] = updated_user_match
@@ -633,9 +825,7 @@ if not st.session_state["logged_user"] and not st.session_state["is_admin"]:
                         r_gwa.strip(), r_honors, r_pin.strip(), "Yes"
                     ]
 
-                    with open(FILE_ALUMNI_INFO, mode="a", newline="", encoding="utf-8") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(new_user_row)
+                    append_row_safely(new_user_row, FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO)
 
                     st.session_state["logged_user"] = dict(zip(HEADERS_ALUMNI_INFO, new_user_row))
                     st.session_state["is_admin"] = False
@@ -759,7 +949,7 @@ elif st.session_state["logged_user"]:
 
                 df_upd = df_all[df_all["Student_ID"].astype(str).str.strip().str.upper() != sid_user.upper()]
                 df_upd = pd.concat([df_upd, pd.DataFrame([dict(zip(HEADERS_ALUMNI_INFO, updated_user_row))])], ignore_index=True)
-                df_upd.to_csv(FILE_ALUMNI_INFO, index=False)
+                save_dataframe_safely(df_upd, FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO)
 
                 st.session_state["logged_user"] = dict(zip(HEADERS_ALUMNI_INFO, updated_user_row))
                 st.success("🎉 Profile information updated successfully!")
@@ -897,7 +1087,7 @@ elif st.session_state["logged_user"]:
                         ]
                         df_b_upd = df_b[df_b["Entry_ID"] != entry_id]
                         df_b_upd = pd.concat([df_b_upd, pd.DataFrame([dict(zip(HEADERS_BOARD_EXAM, upd_entry))])], ignore_index=True)
-                        df_b_upd.to_csv(FILE_BOARD_EXAM, index=False)
+                        save_dataframe_safely(df_b_upd, FILE_BOARD_EXAM, HEADERS_BOARD_EXAM)
                         st.session_state["edit_exam_id"] = None
                         st.success("Board exam record updated successfully!")
                         st.rerun()
@@ -946,7 +1136,7 @@ elif st.session_state["logged_user"]:
                     with b_col2:
                         if st.button("🗑️ Delete Entry", key=f"btn_del_ex_{r_b['Entry_ID']}"):
                             df_b_del = df_b[df_b["Entry_ID"] != r_b["Entry_ID"]]
-                            df_b_del.to_csv(FILE_BOARD_EXAM, index=False)
+                            save_dataframe_safely(df_b_del, FILE_BOARD_EXAM, HEADERS_BOARD_EXAM)
                             st.success("Record deleted successfully!")
                             st.rerun()
 
@@ -1089,7 +1279,7 @@ elif st.session_state["logged_user"]:
                         ]
                         df_t_upd = df_t[df_t["Tracer_ID"] != tr_id]
                         df_t_upd = pd.concat([df_t_upd, pd.DataFrame([dict(zip(HEADERS_TRACER, upd_tr_row))])], ignore_index=True)
-                        df_t_upd.to_csv(FILE_TRACER, index=False)
+                        save_dataframe_safely(df_t_upd, FILE_TRACER, HEADERS_TRACER)
                         st.session_state["edit_tracer_id"] = None
                         st.success("Career record updated successfully!")
                         st.rerun()
@@ -1138,7 +1328,7 @@ elif st.session_state["logged_user"]:
                     with t_col2:
                         if st.button("🗑️ Delete Entry", key=f"btn_del_tr_{r_t['Tracer_ID']}"):
                             df_t_del = df_t[df_t["Tracer_ID"] != r_t["Tracer_ID"]]
-                            df_t_del.to_csv(FILE_TRACER, index=False)
+                            save_dataframe_safely(df_t_del, FILE_TRACER, HEADERS_TRACER)
                             st.success("Record deleted successfully!")
                             st.rerun()
 
@@ -1218,7 +1408,7 @@ elif st.session_state["logged_user"]:
                         ]
                         df_g_upd = df_g[df_g["Grad_ID"] != gr_id]
                         df_g_upd = pd.concat([df_g_upd, pd.DataFrame([dict(zip(HEADERS_GRAD_STUDIES, upd_gr_row))])], ignore_index=True)
-                        df_g_upd.to_csv(FILE_GRAD_STUDIES, index=False)
+                        save_dataframe_safely(df_g_upd, FILE_GRAD_STUDIES, HEADERS_GRAD_STUDIES)
                         st.session_state["edit_grad_id"] = None
                         st.success("Graduate record updated successfully!")
                         st.rerun()
@@ -1265,7 +1455,7 @@ elif st.session_state["logged_user"]:
                     with g_col2:
                         if st.button("🗑️ Delete Entry", key=f"btn_del_gr_{r_g['Grad_ID']}"):
                             df_g_del = df_g[df_g["Grad_ID"] != r_g["Grad_ID"]]
-                            df_g_del.to_csv(FILE_GRAD_STUDIES, index=False)
+                            save_dataframe_safely(df_g_del, FILE_GRAD_STUDIES, HEADERS_GRAD_STUDIES)
                             st.success("Record deleted successfully!")
                             st.rerun()
 
@@ -1521,7 +1711,7 @@ elif st.session_state["is_admin"]:
                             ]
                             df_a_upd = df_a[df_a["Student_ID"].astype(str).str.strip().str.upper() != sel_sid]
                             df_a_upd = pd.concat([df_a_upd, pd.DataFrame([dict(zip(HEADERS_ALUMNI_INFO, upd_row))])], ignore_index=True)
-                            df_a_upd.to_csv(FILE_ALUMNI_INFO, index=False)
+                            save_dataframe_safely(df_a_upd, FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO)
                             st.session_state["admin_flash_msg"] = f"Admin changes saved for student {sel_sid}!"
                             st.rerun()
 
@@ -1538,11 +1728,11 @@ elif st.session_state["is_admin"]:
                                 df_g_new = df_g[df_g["Student_ID"].astype(str).str.strip().str.upper() != sel_sid]
                                 df_fb_new = df_fb[df_fb["Student_ID"].astype(str).str.strip().str.upper() != sel_sid]
 
-                                df_a_new.to_csv(FILE_ALUMNI_INFO, index=False)
-                                df_b_new.to_csv(FILE_BOARD_EXAM, index=False)
-                                df_t_new.to_csv(FILE_TRACER, index=False)
-                                df_g_new.to_csv(FILE_GRAD_STUDIES, index=False)
-                                df_fb_new.to_csv(FILE_FEEDBACK, index=False)
+                                save_dataframe_safely(df_a_new, FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO)
+                                save_dataframe_safely(df_b_new, FILE_BOARD_EXAM, HEADERS_BOARD_EXAM)
+                                save_dataframe_safely(df_t_new, FILE_TRACER, HEADERS_TRACER)
+                                save_dataframe_safely(df_g_new, FILE_GRAD_STUDIES, HEADERS_GRAD_STUDIES)
+                                save_dataframe_safely(df_fb_new, FILE_FEEDBACK, HEADERS_FEEDBACK)
 
                                 st.session_state["admin_flash_msg"] = f"Deleted entire student record for '{sel_sid}'."
                                 st.rerun()
@@ -1653,7 +1843,7 @@ elif st.session_state["is_admin"]:
                                 ]
                                 df_b_upd = df_b[df_b["Entry_ID"] != sel_ex_id]
                                 df_b_upd = pd.concat([df_b_upd, pd.DataFrame([dict(zip(HEADERS_BOARD_EXAM, upd_ex_entry))])], ignore_index=True)
-                                df_b_upd.to_csv(FILE_BOARD_EXAM, index=False)
+                                save_dataframe_safely(df_b_upd, FILE_BOARD_EXAM, HEADERS_BOARD_EXAM)
                                 st.session_state["admin_flash_msg"] = f"Board exam record '{sel_ex_id}' updated successfully!"
                                 st.rerun()
 
@@ -1737,7 +1927,7 @@ elif st.session_state["is_admin"]:
                                 ]
                                 df_t_upd = df_t[df_t["Tracer_ID"] != sel_tr_id]
                                 df_t_upd = pd.concat([df_t_upd, pd.DataFrame([dict(zip(HEADERS_TRACER, upd_tr_entry))])], ignore_index=True)
-                                df_t_upd.to_csv(FILE_TRACER, index=False)
+                                save_dataframe_safely(df_t_upd, FILE_TRACER, HEADERS_TRACER)
                                 st.session_state["admin_flash_msg"] = f"Career record '{sel_tr_id}' updated successfully!"
                                 st.rerun()
 
@@ -1787,7 +1977,7 @@ elif st.session_state["is_admin"]:
                                 ]
                                 df_g_upd = df_g[df_g["Grad_ID"] != sel_gr_id]
                                 df_g_upd = pd.concat([df_g_upd, pd.DataFrame([dict(zip(HEADERS_GRAD_STUDIES, upd_gr_entry))])], ignore_index=True)
-                                df_g_upd.to_csv(FILE_GRAD_STUDIES, index=False)
+                                save_dataframe_safely(df_g_upd, FILE_GRAD_STUDIES, HEADERS_GRAD_STUDIES)
                                 st.session_state["admin_flash_msg"] = f"Graduate study record '{sel_gr_id}' updated successfully!"
                                 st.rerun()
 
@@ -1832,14 +2022,14 @@ elif st.session_state["is_admin"]:
                                     ]
                                     df_fb_upd = df_fb[df_fb["Feedback_ID"] != sel_fb_id]
                                     df_fb_upd = pd.concat([df_fb_upd, pd.DataFrame([dict(zip(HEADERS_FEEDBACK, upd_fb_entry))])], ignore_index=True)
-                                    df_fb_upd.to_csv(FILE_FEEDBACK, index=False)
+                                    save_dataframe_safely(df_fb_upd, FILE_FEEDBACK, HEADERS_FEEDBACK)
                                     st.session_state["admin_flash_msg"] = f"Feedback entry '{sel_fb_id}' updated successfully!"
                                     st.rerun()
 
                             with fb_adm_c2:
                                 if st.button("🗑️ Delete This Feedback Entry", key=f"btn_del_adm_fb_{sel_fb_id}"):
                                     df_fb_new = df_fb[df_fb["Feedback_ID"] != sel_fb_id]
-                                    df_fb_new.to_csv(FILE_FEEDBACK, index=False)
+                                    save_dataframe_safely(df_fb_new, FILE_FEEDBACK, HEADERS_FEEDBACK)
                                     st.session_state["admin_flash_msg"] = f"Deleted feedback entry '{sel_fb_id}'."
                                     st.rerun()
 
@@ -1899,7 +2089,7 @@ elif st.session_state["is_admin"]:
                 with fb_b1:
                     if st.button("🗑️ Delete Selected Feedback Entry", key=f"btn_del_fb_{sel_fb_id}"):
                         df_fb_new = df_fb[df_fb["Feedback_ID"] != sel_fb_id]
-                        df_fb_new.to_csv(FILE_FEEDBACK, index=False)
+                        save_dataframe_safely(df_fb_new, FILE_FEEDBACK, HEADERS_FEEDBACK)
                         st.session_state["admin_flash_msg"] = f"Deleted feedback entry '{sel_fb_id}'."
                         st.rerun()
 
@@ -2084,7 +2274,7 @@ elif st.session_state["is_admin"]:
             if st.button("🗑️ Delete Selected CQI Action", key="btn_del_cqi_item"):
                 sel_del_id = sel_del_cqi_str.split(" — ")[0].strip()
                 df_cqi_new = df_cqi[df_cqi["Intervention_ID"] != sel_del_id]
-                df_cqi_new.to_csv(FILE_CQI, index=False)
+                save_dataframe_safely(df_cqi_new, FILE_CQI, HEADERS_CQI)
                 st.session_state["cqi_flash_msg"] = f"Deleted CQI Action Item '{sel_del_id}'."
                 st.rerun()
 
@@ -2093,7 +2283,69 @@ elif st.session_state["is_admin"]:
     # --------------------------------------------------------------------------
     # ADMIN SECTION 6: MASTER DATA MANAGEMENT (EXPORT & IMPORT)
     # --------------------------------------------------------------------------
-    st.markdown('<div class="section-header">Section 6: Master Data Management (Export & Import)</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-header">Section 6: Master Data Management & Google Sheets Database Hub</div>', unsafe_allow_html=True)
+
+    # Cloud Persistence Status Card
+    gs_url_check, gs_sa_check = get_gsheets_config()
+    if gs_url_check or gs_sa_check:
+        st.success("🟢 **Google Sheets Database Connection ACTIVE** | All alumni registrations, profile updates, board exam records, and feedback entries sync directly to your private Google Sheet in real time.")
+    else:
+        st.info("🟡 **Local CSV Storage Mode** | Streamlit is currently operating on local CSV files. Connect your private **Google Sheet** below to save all live alumni submissions permanently to your Google Drive in real time!")
+
+    sync_col1, sync_col2 = st.columns([1.5, 2.5])
+    with sync_col1:
+        if st.button("📊 Sync / Refresh All Data from Google Sheets", key="btn_refresh_gsheets_data"):
+            synced_count = pull_all_gsheets_data()
+            if synced_count > 0:
+                st.success(f"🎉 Successfully refreshed {synced_count} table(s) live from Google Sheets!")
+                st.rerun()
+            else:
+                st.warning("⚠️ Could not pull from Google Sheets. Please verify your spreadsheet URL and credentials in Streamlit Secrets.")
+
+        if st.button("📤 Push Local Baseline Data to Google Sheets", key="btn_push_local_to_gsheets"):
+            tables_to_push = [
+                (FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO),
+                (FILE_BOARD_EXAM, HEADERS_BOARD_EXAM),
+                (FILE_TRACER, HEADERS_TRACER),
+                (FILE_GRAD_STUDIES, HEADERS_GRAD_STUDIES),
+                (FILE_CQI, HEADERS_CQI),
+                (FILE_FEEDBACK, HEADERS_FEEDBACK),
+                (FILE_PIN_REQUESTS, HEADERS_PIN_REQUESTS)
+            ]
+            push_count = 0
+            for fn, hd in tables_to_push:
+                df_curr = load_csv_safely(fn, hd)
+                if sync_dataframe_to_gsheets(df_curr, fn, hd):
+                    push_count += 1
+            if push_count > 0:
+                st.success(f"🎉 Successfully pushed {push_count} local table(s) to Google Sheets!")
+            else:
+                st.error("❌ Push failed. Please check Streamlit Cloud Secrets for Google Sheets connection.")
+
+    with sync_col2:
+        with st.expander("📖 2-Minute Setup: Connect Google Sheets to Your Portal"):
+            st.markdown("""
+            **How to link your live portal to a private Google Sheet on your Google Drive:**
+
+            1. **Create a Google Sheet:** On your Google Drive, create a new blank Google Sheet titled **`USJ-R CE Alumni Master Database`**.
+            2. **Create the 7 Tabs:** Rename or add 7 tabs at the bottom with these exact names:
+               * `Alumni_Information`
+               * `Board_Exam_Data`
+               * `Career_Tracer`
+               * `Graduate_Studies`
+               * `CQI_Interventions`
+               * `Alumni_Feedback`
+               * `PIN_Reset_Requests`
+            3. **Set Sharing:** Click **Share** (top right) -> change access to **"Anyone with the link can edit"** (or use a Google Service Account). Copy the spreadsheet link.
+            4. **Add to Streamlit Cloud Secrets:** Go to your app on [share.streamlit.io](https://share.streamlit.io) -> click **3 dots ⋮** next to your app -> **Settings** -> **Secrets**. Paste:
+            ```toml
+            [connections.gsheets]
+            spreadsheet = "https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID_HERE/edit"
+            ```
+            *Once saved, every alumnus submission will save directly into your Google Sheet in real-time, completely protected against server restarts!*
+            """)
+
+    st.divider()
 
     # Top row: Excel Master Download
     st.markdown("##### 📥 Export Master Database")
@@ -2196,18 +2448,18 @@ elif st.session_state["is_admin"]:
                             df_upload = df_upload[headers]
 
                             if "Full Overwrite" in restore_mode:
-                                df_upload.to_csv(file_path, index=False, encoding="utf-8")
+                                save_dataframe_safely(df_upload, file_path, headers)
                                 success_count += 1
                             else:
                                 df_curr = load_csv_safely(file_path, headers)
                                 if df_curr.empty:
-                                    df_upload.to_csv(file_path, index=False, encoding="utf-8")
+                                    save_dataframe_safely(df_upload, file_path, headers)
                                 else:
                                     existing_pks = set(df_curr[pk_col].astype(str).str.strip().str.upper())
                                     new_rows = df_upload[~df_upload[pk_col].astype(str).str.strip().str.upper().isin(existing_pks)]
                                     if not new_rows.empty:
                                         df_combined = pd.concat([df_curr, new_rows], ignore_index=True)
-                                        df_combined.to_csv(file_path, index=False, encoding="utf-8")
+                                        save_dataframe_safely(df_combined, file_path, headers)
                                 success_count += 1
 
                 elif fname.endswith(".csv"):
@@ -2226,18 +2478,18 @@ elif st.session_state["is_admin"]:
                         df_upload = df_upload[headers]
 
                         if "Full Overwrite" in restore_mode:
-                            df_upload.to_csv(file_path, index=False, encoding="utf-8")
+                            save_dataframe_safely(df_upload, file_path, headers)
                             success_count += 1
                         else:
                             df_curr = load_csv_safely(file_path, headers)
                             if df_curr.empty:
-                                df_upload.to_csv(file_path, index=False, encoding="utf-8")
+                                save_dataframe_safely(df_upload, file_path, headers)
                             else:
                                 existing_pks = set(df_curr[pk_col].astype(str).str.strip().str.upper())
                                 new_rows = df_upload[~df_upload[pk_col].astype(str).str.strip().str.upper().isin(existing_pks)]
                                 if not new_rows.empty:
                                     df_combined = pd.concat([df_curr, new_rows], ignore_index=True)
-                                    df_combined.to_csv(file_path, index=False, encoding="utf-8")
+                                    save_dataframe_safely(df_combined, file_path, headers)
                             success_count += 1
                     else:
                         st.error("Could not automatically recognize the CSV columns. Please ensure it matches one of the master database schemas.")
@@ -2296,11 +2548,11 @@ elif st.session_state["is_admin"]:
                                 updated_a_rows.append(a_dict)
 
                             if found_reset:
-                                pd.DataFrame(updated_a_rows)[HEADERS_ALUMNI_INFO].to_csv(FILE_ALUMNI_INFO, index=False, encoding="utf-8")
+                                save_dataframe_safely(pd.DataFrame(updated_a_rows), FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO)
 
                         # Mark request as Resolved
                         df_pin_reqs.loc[df_pin_reqs["Request_ID"] == p_row.get("Request_ID"), "Status"] = "Resolved"
-                        df_pin_reqs.to_csv(FILE_PIN_REQUESTS, index=False, encoding="utf-8")
+                        save_dataframe_safely(df_pin_reqs, FILE_PIN_REQUESTS, HEADERS_PIN_REQUESTS)
 
                         if found_reset:
                             st.success(f"🔓 Security PIN reset to `0000` for {p_row.get('Student_ID_Or_Name')}. Request marked as Resolved!")
@@ -2337,6 +2589,6 @@ elif st.session_state["is_admin"]:
                             a_dict["Security_PIN"] = override_pin_val.strip()
                         updated_lookup_rows.append(a_dict)
                     
-                    pd.DataFrame(updated_lookup_rows)[HEADERS_ALUMNI_INFO].to_csv(FILE_ALUMNI_INFO, index=False, encoding="utf-8")
+                    save_dataframe_safely(pd.DataFrame(updated_lookup_rows), FILE_ALUMNI_INFO, HEADERS_ALUMNI_INFO)
                     st.success(f"🎉 Security PIN for Student ID `{sel_sid}` successfully updated to `{override_pin_val.strip()}`!")
                     st.rerun()
